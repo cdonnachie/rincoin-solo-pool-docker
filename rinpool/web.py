@@ -93,7 +93,7 @@ class Web:
             "networkHashrate": net_hash,
             "reward": job.value if job else None,
             "transactions": len(job.txs) if job else None,
-            "spacing": 300,
+            "spacing": 60,  # seconds between blocks (nPowTargetSpacing)
             "name": p.settings.values["name"],
             **summary,
         })
