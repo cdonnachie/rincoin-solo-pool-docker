@@ -20,6 +20,9 @@ VERSION_MASK = 0x1FFFE000
 # Shares down to this fraction of the assigned difficulty count, for a share found just before
 # a difficulty change reached the miner
 TOLERANCE = 0.90
+# cpuminer-opt and most cpuminer forks apply a new difficulty only with the next job, so shares
+# at the previous difficulty keep arriving briefly after a change; for this long they still count
+DIFF_GRACE = 15.0
 
 
 class StratumError(Exception):
@@ -40,6 +43,9 @@ class Session:
         self.version_mask = 0
         self.software = ""
         self.submitted: deque = deque(maxlen=200)
+        self.sent_diff: float | None = None  # the last difficulty sent on this connection
+        self.previous_diff: float | None = None
+        self.diff_changed_at = 0.0
         self.last_activity = time.time()
         self.closed = False
 
@@ -56,9 +62,18 @@ class Session:
     async def notify(self, method: str, params: list):
         await self.send({"id": None, "method": method, "params": params})
 
-    async def set_difficulty(self, diff: float):
+    async def set_difficulty(self, diff: float, resend: bool = True):
+        """Sends the difficulty, and by default the current job again, since many miners only
+        take up a new difficulty with the next job."""
+        old = self.sent_diff
+        if old is not None and old != diff:
+            self.previous_diff, self.diff_changed_at = old, time.time()
+        self.sent_diff = diff
         self.worker.difficulty = diff
         await self.notify("mining.set_difficulty", [diff])
+        job = self.pool.templates.current
+        if resend and job and self.script is not None:
+            await self.notify("mining.notify", job.notify_params(self.script))
 
     async def send_job(self, job):
         if self.script is None:
@@ -66,7 +81,7 @@ class Session:
         if self.vardiff:
             capped = self.vardiff.cap(job.network_diff)
             if capped:
-                await self.set_difficulty(capped)
+                await self.set_difficulty(capped, resend=False)
         await self.notify("mining.notify", job.notify_params(self.script))
         self.last_activity = time.time()
 
@@ -173,7 +188,7 @@ class Session:
 
     async def start_mining(self):
         job = self.pool.templates.current
-        await self.set_difficulty(self.vardiff.difficulty)
+        await self.set_difficulty(self.vardiff.difficulty, resend=False)
         if job:
             await self.send_job_clean(job)
 
@@ -190,7 +205,7 @@ class Session:
         if lowered:
             await self.set_difficulty(lowered)
         elif time.time() - self.last_activity > 45:
-            await self.set_difficulty(self.vardiff.difficulty)
+            await self.set_difficulty(self.vardiff.difficulty, resend=False)
             self.last_activity = time.time()
 
     # --- shares ---
@@ -236,6 +251,10 @@ class Session:
 
         header, coinbase, h, value, share_diff = self._check(job, en2, ntime_i, nonce_le, version_for(job))
         assigned = self.vardiff.difficulty
+        if (self.previous_diff is not None and share_diff < assigned * TOLERANCE
+                and time.time() - self.diff_changed_at < DIFF_GRACE):
+            # Found before the miner took up the new difficulty: counts at the one it had
+            assigned = min(assigned, self.previous_diff)
         is_block = value <= job.target
         if not is_block and share_diff < assigned * TOLERANCE:
             self.pool.stats.share(self.worker, assigned, share_diff, False, job.height, job.network_diff)

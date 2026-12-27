@@ -259,6 +259,28 @@ class Shares(unittest.TestCase):
         self.assertIn(c.address_script(self.addr, "main").hex(), self.rpc.submitted[0])
         self.assertEqual(self.stats.blocks[0]["status"], "pending")
 
+    def test_raised_difficulty_resends_job_and_keeps_old_shares_briefly(self):
+        """cpuminer-opt takes up a new difficulty with the next job: the pool sends the job again,
+        and shares at the old difficulty found in the meantime still count for a while."""
+        j = self.job("1", 0x5F5E1000)
+        s = self.session()
+        s.vardiff.difficulty = 1e-12
+        asyncio.run(s.set_difficulty(1e-12, resend=False))
+        s.writer.lines.clear()
+        s.vardiff.difficulty = 1e6
+        asyncio.run(s.set_difficulty(1e6))
+        sent = [json.loads(line) for line in s.writer.lines]
+        self.assertEqual([m["method"] for m in sent], ["mining.set_difficulty", "mining.notify"])
+        self.assertEqual(sent[1]["params"][0], "1")
+        nonce, _ = self.find_nonce(s, j, j.ntime, 1e-12)
+        self.assertTrue(asyncio.run(s.submit("w", "1", "00000000", "5f5e1000", nonce)))
+        self.assertEqual((s.worker.accepted, s.worker.rejected), (1, 0))
+        # After the grace period the old difficulty no longer counts
+        s.diff_changed_at -= stratum.DIFF_GRACE + 1
+        nonce2 = next(n for n in (format(i, "08x") for i in range(1, 1 << 20)) if n != nonce)
+        with self.assertRaises(StratumError):
+            asyncio.run(s.submit("w", "1", "00000000", "5f5e1000", nonce2))
+
     def test_block_carries_the_coinbase_witness(self):
         s = self.session()
         commitment = c.witness_commitment([])
