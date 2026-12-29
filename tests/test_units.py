@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -223,6 +224,18 @@ class Shares(unittest.TestCase):
         self.settings.save({"name": "", "startDifficulty": 64, "fixedDifficulty": False})
         asyncio.run(self.pool.apply_settings())
         self.assertFalse(s.vardiff.fixed)
+
+    def test_reconnect_starts_hashrate_afresh(self):
+        s = Session(self.pool, None, FakeWriter(), bytes.fromhex("00000001"))
+        asyncio.run(s.authorize(self.addr + ".rig", "x"))
+        w = s.worker
+        now = time.time()
+        w.window.extend((now - 300 + i, 0.01) for i in range(100))  # the previous run's shares
+        w.connections = 0  # every connection closed
+        asyncio.run(Session(self.pool, None, FakeWriter(), bytes.fromhex("00000002")).authorize(self.addr + ".rig", "x"))
+        self.assertEqual(len(w.window), 0)
+        w.window.append((now + 40, 0.01))
+        self.assertAlmostEqual(w.hashrate(now + 40), 0.01 * 2**32 / 40, delta=0.01 * 2**32)
 
     def test_bad_address(self):
         s = Session(self.pool, None, FakeWriter(), b"\0\0\0\1")
